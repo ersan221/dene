@@ -1,0 +1,134 @@
+import pandas as pd
+import networkx as nx
+from itertools import combinations
+from collections import Counter
+import gc # Hafıza temizliği için
+
+# --- AYARLAR ---
+MIN_TEYIT = 3         # En az 3 kere yan yana görülenler gerçek komşu sayılır
+MAX_GRUP_BOYUTU = 100 # GÜVENLİK KİLİDİ: Bir kutuda 100'den fazla sayaç varsa işlem yapma (Patlamayı önler)
+
+try:
+    # 1. VERİ OKUMA (500.000 Satır)
+    # Excel'den veriyi çekiyoruz
+    df = xl("Sheet1!A1:O500000", headers=True)
+    df.columns = df.columns.str.strip().str.lower()
+    
+    # Gereksiz sütunları yükleme aşamasında eleyelim
+    cols = ['yeni_kofra', 'tesisat_numarasi']
+    # Sadece var olan sütunları seç (Hata riskine karşı)
+    if set(cols).issubset(df.columns):
+        df = df[cols].copy()
+    else:
+        raise ValueError("Gerekli sütunlar (yeni_kofra, tesisat_numarasi) bulunamadı.")
+    
+    # Boş verileri at
+    df.dropna(inplace=True)
+    
+    # --- PERFORMANS OPTİMİZASYONU ---
+    # 500.000 satırda String (Metin) işlemleri çok yavaştır.
+    # 'Category' tipi kullanarak RAM kullanımını %90 azaltıyoruz.
+    df['yeni_kofra'] = df['yeni_kofra'].astype(str).str.strip().astype('category')
+    df['tesisat_numarasi'] = df['tesisat_numarasi'].astype(str).str.strip().str.replace(r'\.0$', '', regex=True)
+
+    # 2. ZİYARET BELİRLEME
+    # "Kofra değişti mi?" sorusuyla grupları buluyoruz
+    cond = df['yeni_kofra'] != df['yeni_kofra'].shift(1)
+    df['Ziyaret_ID'] = cond.cumsum()
+
+    # 3. HAVUZLARA AYIRMA
+    # Gruplama işlemini yapıyoruz
+    gruplar = df.groupby('Ziyaret_ID')['tesisat_numarasi'].unique()
+    
+    # İşimiz biten ham veriyi silelim (RAM Açıyoruz)
+    del df
+    gc.collect()
+
+    edges = []          # Apartman bağlantıları
+    tekil_okumalar = [] # Müstakil okumalar
+
+    for grup in gruplar:
+        grup_len = len(grup)
+        
+        # Müstakil
+        if grup_len == 1:
+            tekil_okumalar.append(grup[0])
+        
+        # Apartman (2 ile 100 arası büyüklüktekiler)
+        # 100 sınırı, veri hatası yüzünden oluşmuş devasa grupların sistemi kilitlemesini engeller.
+        elif 2 <= grup_len <= MAX_GRUP_BOYUTU:
+            grup_sirali = sorted(grup)
+            edges.extend(list(combinations(grup_sirali, 2)))
+
+    rapor_satirlari = []
+
+    # --- KISIM A: APARTMAN ANALİZİ (NetworkX) ---
+    if edges:
+        edges_df = pd.DataFrame(edges, columns=['source', 'target'])
+        
+        # Gruplama ve Sayma
+        edge_counts = edges_df.groupby(['source', 'target']).size().reset_index(name='weight')
+        
+        # Filtre: En az MIN_TEYIT kadar yan yana gelenler
+        guclu_baglar = edge_counts[edge_counts['weight'] >= MIN_TEYIT]
+        
+        # RAM Temizliği
+        del edges
+        del edges_df
+        gc.collect()
+
+        if not guclu_baglar.empty:
+            # Grafiği Oluştur
+            G = nx.from_pandas_edgelist(guclu_baglar, 'source', 'target', 'weight')
+            
+            # 
+            # Binaları (Connected Components) Bul
+            for i, bilesen in enumerate(nx.connected_components(G)):
+                sub_graph = G.subgraph(bilesen)
+                
+                bucket_3 = []
+                bucket_4 = []
+                bucket_5_plus = []
+                
+                for node in sub_graph.nodes():
+                    # En güçlü bağını bul
+                    weights = [d['weight'] for u, v, d in sub_graph.edges(node, data=True)]
+                    max_score = max(weights) if weights else 0
+                    
+                    if max_score == 3: bucket_3.append(node)
+                    elif max_score == 4: bucket_4.append(node)
+                    elif max_score >= 5: bucket_5_plus.append(node)
+                
+                rapor_satirlari.append({
+                    'Tip': 'Apartman',
+                    'Toplam_Abone': len(bilesen),
+                    '3_Kez_Teyitli': ", ".join(sorted(bucket_3)),
+                    '4_Kez_Teyitli': ", ".join(sorted(bucket_4)),
+                    '5+_Kez_Teyitli': ", ".join(sorted(bucket_5_plus))
+                })
+
+    # --- KISIM B: MÜSTAKİL ANALİZİ ---
+    tekil_sayac = Counter(tekil_okumalar)
+    
+    for abone, sayi in tekil_sayac.items():
+        if sayi >= MIN_TEYIT:
+            rapor_satirlari.append({
+                'Tip': 'Müstakil',
+                'Toplam_Abone': 1,
+                '3_Kez_Teyitli': abone if sayi == 3 else "",
+                '4_Kez_Teyitli': abone if sayi == 4 else "",
+                '5+_Kez_Teyitli': abone if sayi >= 5 else ""
+            })
+
+    # --- SONUÇ TABLOSU ---
+    final_tablo = pd.DataFrame(rapor_satirlari)
+    
+    if not final_tablo.empty:
+        final_tablo = final_tablo.sort_values(by=['Tip', 'Toplam_Abone'], ascending=[True, False])
+        cols_order = ['Tip', 'Toplam_Abone', '3_Kez_Teyitli', '4_Kez_Teyitli', '5+_Kez_Teyitli']
+        final_tablo = final_tablo[cols_order]
+
+except Exception as e:
+    final_tablo = pd.DataFrame([f"Hata oluştu: {str(e)}"])
+
+final_tablo
